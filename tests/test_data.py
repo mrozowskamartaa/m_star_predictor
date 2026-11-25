@@ -247,6 +247,15 @@ def _write(d, suffix, key, arr, depth=None):
     ds.to_netcdf(d / f"{NAME}_{suffix}")
 
 
+BL_METHODS = ("tke", "rh18")
+
+
+def _write_per_method(d, suffix, key, arr):
+    """Boundary-layer quantities come per bl method: (case, bl_method, time)."""
+    xr.Dataset({key: (("case", "bl_method", "time"), arr)},
+               coords={"bl_method": list(BL_METHODS)}).to_netcdf(d / f"{NAME}_{suffix}")
+
+
 @pytest.fixture
 def raw(tmp_path):
     """A synthetic raw-file tree; factory lets each test drop or perturb files."""
@@ -256,13 +265,15 @@ def raw(tmp_path):
         s = lambda: rng.normal(size=(N_CASES, N_TIME))
         d = tmp_path / f"raw_{with_surf}_{eps_depth}"
         d.mkdir(exist_ok=True)
-        cases = {f"c{i}": dict(heat_flux=-10.0, tx=0.01 * (i + 1), lat=45.0)
+        cases = {f"c{i}": dict(heat_flux=-10.0, tx=0.01 * (i + 1), lat=45.0, temp_grad=0.01)
                  for i in range(N_CASES)}
         (d / f"{NAME}_training_set_cases.json").write_text(json.dumps(cases))
-        for suffix, key in [("M.nc", "M"), ("bl.nc", "bl"), ("tke_bl.nc", "bl"),
-                            ("SS_bl_avg.nc", "SS_bl_mean"), ("NN_bl_avg.nc", "NN_bl_mean"),
-                            ("wb_dataset.nc", "wb"), ("u_bl.nc", "u_bl"), ("v_bl.nc", "v_bl")]:
+        for suffix, key in [("M.nc", "M"), ("wb_dataset.nc", "wb"),
+                            ("M_tke_scaled.nc", "M"), ("M_rh18_scaled.nc", "M")]:
             _write(d, suffix, key, s())
+        for suffix, key in [("bl.nc", "bl"), ("SS_bl.nc", "SS_bl"), ("NN_bl.nc", "NN_bl"),
+                            ("Rig_bl.nc", "Rig_bl"), ("u_bl.nc", "u_bl"), ("v_bl.nc", "v_bl")]:
+            _write_per_method(d, suffix, key, rng.normal(size=(N_CASES, len(BL_METHODS), N_TIME)))
         if with_surf:
             _write(d, "u_surf.nc", "u_surf", s())
             _write(d, "v_surf.nc", "v_surf", s())
@@ -280,7 +291,7 @@ def raw(tmp_path):
 
 def test_transient_derives_both_velocity_levels(raw):
     ds = TransientDatasetMaker(str(raw()), NAME).build()
-    for level in ("surf", "bl"):
+    for level in ("surf", "bl_tke", "bl_rh18"):
         assert {f"{level}_work", f"{level}_veer", f"{level}_work_along_tau"} <= set(ds.data_vars)
     assert ds.attrs["vars_skipped"] == ""
 
@@ -290,7 +301,7 @@ def test_missing_optional_file_skips_instead_of_breaking(raw):
     with pytest.warns(UserWarning, match="skipped"):
         ds = TransientDatasetMaker(str(raw(with_surf=False)), NAME).build()
     assert not any(v.startswith("surf_") for v in ds.data_vars)
-    assert "bl_work" in ds.data_vars              # the other pair still derived
+    assert "bl_tke_work" in ds.data_vars              # the other pair still derived
     assert ds.attrs["vars_skipped"] == "u_surf,v_surf"
 
 
@@ -325,7 +336,7 @@ def test_duplicate_output_names_rejected(raw):
 def test_sources_attr_records_provenance(raw):
     ds = TransientDatasetMaker(str(raw()), NAME).build()
     assert "M<-M.nc:M" in ds.attrs["sources"]
-    assert "SS_bl<-SS_bl_avg.nc:SS_bl_mean" in ds.attrs["sources"]
+    assert "SS_bl<-SS_bl.nc:SS_bl" in ds.attrs["sources"]
 
 
 # --------------------------------------------------------------------------- #
@@ -365,5 +376,5 @@ def test_tau_min_mask_drops_cases(raw):
 
 
 def test_mean_maker_reads_npy(raw):
-    ds = MeanDatasetMaker(str(raw(with_surf=False)), NAME).build()
+    ds = MeanDatasetMaker(str(raw(with_surf=False)), NAME, dt=1800.0).build()
     assert ds.M.dims == ("case",) and ds.attrs["n_cases"] == N_CASES

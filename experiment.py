@@ -81,6 +81,9 @@ class PredictorConfig:
     target_tendency: bool = False   # train on dM, reconstruct state by cumulative sum
 
     def __post_init__(self):
+        # JSON has no tuples: a loaded config carries time_range as a list
+        if self.time_range is not None:
+            self.time_range = tuple(self.time_range)
         if self.target_tendency and self.predict_tendency:
             raise ValueError(
                 "target_tendency (dM target, integrated afterwards) and "
@@ -204,6 +207,9 @@ class Prediction:
     feature_names: Optional[List[str]] = None
     mode: str = "parallel"
     config: Optional[PredictorConfig] = None
+    # dataset time index of element 0 of the split series (lags / time_range trim
+    # the start), so windows and time axes line up with the raw dataset
+    time_offset: int = 0
 
     def split(self, name="val"):
         return getattr(self, name)
@@ -259,6 +265,18 @@ def _predict_split(cfg, path, net, device):
 # TODO: add mean pred flag or add restore_mean to handle when saved dataset used for training
 #       is different than the one we want to run the prediction on 
 
+def series_time_offset(cfg) -> int:
+    """Dataset time index of the first element of the restored truth/pred series.
+
+    The selector keeps window [lo, hi); the target at lag L holds y[t - L], and a
+    tendency target's state trajectory starts one step earlier (at lag L + 1).
+    """
+    n_full = 10 ** 9                       # any length past every bound; only lo is used
+    lo, _ = cfg.to_selector()._window(n_full)
+    lag = cfg.target[0].get("lag", 0) or 0
+    return lo - lag - (1 if cfg.target_tendency else 0)
+
+
 def restore(run_dir, override_val_path=None, device="cpu") -> Prediction:
     cfg = PredictorConfig.load(run_dir)
     if override_val_path:
@@ -272,6 +290,7 @@ def restore(run_dir, override_val_path=None, device="cpu") -> Prediction:
         train=_predict_split(cfg, cfg.dataset_path, net, device),
         val=_predict_split(cfg, cfg.val_dataset_path, net, device),
         feature_names=cfg.feature_names, mode=cfg.mode, config=cfg,
+        time_offset=series_time_offset(cfg),
     )
 
 
@@ -289,7 +308,7 @@ def persistence_prediction(ds, target="M", label="persistence") -> Prediction:
     truth = M[:, 1:]
     pred = M[:, :-1]
     split = Split(truth=truth, pred=pred, n_time=truth.shape[1], n_cases=truth.shape[0])
-    return Prediction(label=label, val=split)
+    return Prediction(label=label, val=split, time_offset=1)
 
 
 def epbl_prediction(ds, neutral_mode="Nb", H="bl_tke", label="ePBL") -> Prediction:

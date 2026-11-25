@@ -40,7 +40,7 @@ def _base_config(**over):
         feature_mean=[0.0, 0.0], feature_std=[1.0, 1.0],
         target_mean=[0.0], target_std=[1.0],
         train_loss_trajectory=[1.0], test_loss_trajectory=[1.0],
-        n_time=9, n_time_val=9, n_cases=4, n_cases_val=4, rmse=0.1,
+        n_time=9, n_time_val=9, n_cases=4, n_cases_val=4, val_rmse=0.1, time_range=(None, None),
     )
     defaults.update(over)
     return PredictorConfig(**defaults)
@@ -68,7 +68,7 @@ def test_config_builds_network_and_selector():
 
 def test_registry_lists_and_tabulates(tmp_path):
     for i, rid in enumerate(["predictor_1", "predictor_2"]):
-        _base_config(run_id=rid, rmse=0.1 * i).save(str(tmp_path / rid))
+        _base_config(run_id=rid, val_rmse=0.1 * i).save(str(tmp_path / rid))
     reg = Registry(str(tmp_path))
     assert reg.run_ids() == ["predictor_1", "predictor_2"]
     table = reg.table()

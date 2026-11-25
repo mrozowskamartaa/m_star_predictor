@@ -248,7 +248,10 @@ class DatasetMaker(ABC):
                 continue
             else:
                 raw = xr.open_dataset(path)
-                if "bl" in s.name:
+                if s.key not in raw:
+                    raise KeyError(f"{path}: no variable {s.key!r} "
+                                   f"(found {list(raw.data_vars)})")
+                if "bl_method" in raw[s.key].dims:     # one variable per bl method
                     for method in raw.bl_method.values:
                         name = f"{s.name}_{method}"
                         data[name] = raw[s.key].sel(bl_method=method).values
@@ -538,7 +541,7 @@ class FeatureSelector:
         self.drop_zero_std = drop_zero_std
         self.strict_nan = strict_nan
         self.target_tendency = target_tendency
-        self.t_min, self.t_max = time_range
+        self.t_min, self.t_max = time_range if time_range is not None else (None, None)
 
     def _time_bounds(self, bound, n_time, val):
         if bound and bound < 0:
