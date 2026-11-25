@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, asdict, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 import xarray as xr
@@ -35,7 +35,7 @@ WEIGHTS_FILE = "weights.pt"
 # Config
 # --------------------------------------------------------------------------- #
 def _spec_dicts(specs):
-    return [dict(name=s.name, lag=s.lag, transform=s.transform) for s in specs]
+    return [dict(name=s.name, lag=s.lag, transform=s.transform, constant=s.constant) for s in specs]
 
 
 def _specs(dicts):
@@ -52,6 +52,7 @@ class PredictorConfig:
     forcings: List[dict]
     target: List[dict]
     feature_names: List[str]        # final, expanded, post zero-std drop
+    time_range: Tuple[int, int]
     network: str                    # "fcnn" | "linear"
     n_neurons_list: List[int]
     activation: str                 # "relu" | "tanh"
@@ -75,7 +76,7 @@ class PredictorConfig:
     n_time_val: int
     n_cases: int
     n_cases_val: int
-    rmse: float
+    val_rmse: float
     notes: str = ""
     target_tendency: bool = False   # train on dM, reconstruct state by cumulative sum
 
@@ -104,6 +105,7 @@ class PredictorConfig:
             mode=mode or self.selector_mode,
             drop_zero_std=False,     # columns already fixed at train time
             target_tendency=self.target_tendency,
+            time_range=self.time_range
         )
 
     def build_network(self):
@@ -135,7 +137,7 @@ class Registry:
     """Lists and loads runs under a root directory (e.g. m_star_predictors/)."""
 
     SCALAR_FIELDS = ("run_id", "mode", "network", "activation", "predict_tendency",
-                     "n_ar", "k", "learning_rate", "weight_decay", "n_epochs", "rmse")
+                     "n_ar", "k", "learning_rate", "weight_decay", "n_epochs", "val_rmse")
 
     def __init__(self, root):
         self.root = root
@@ -186,8 +188,12 @@ class Split:
         return p.reshape(-1), t.reshape(-1)
 
     def rmse(self, quantity="state"):
-        p, t = self.flat(quantity)
-        return compute_rmse(p, t).item()
+        t, p = self.flat(quantity)
+        return compute_rmse(t, p).item()
+
+    def rmse_per_case(self, quantity="state"):
+        t, p = self.series(quantity)
+        return ((p - t) ** 2).mean(dim=1).sqrt()
 
 
 @dataclass
@@ -250,8 +256,13 @@ def _predict_split(cfg, path, net, device):
                  features=res.X.reshape(nc, nt, -1), feature_names=res.feature_names)
 
 
-def restore(run_dir, device="cpu") -> Prediction:
+# TODO: add mean pred flag or add restore_mean to handle when saved dataset used for training
+#       is different than the one we want to run the prediction on 
+
+def restore(run_dir, override_val_path=None, device="cpu") -> Prediction:
     cfg = PredictorConfig.load(run_dir)
+    if override_val_path:
+        cfg.val_dataset_path = override_val_path
     net = cfg.build_network()
     net.load_state_dict(torch.load(os.path.join(run_dir, WEIGHTS_FILE),
                                    map_location=device))
@@ -290,6 +301,8 @@ def epbl_prediction(ds, neutral_mode="Nb", H="bl_tke", label="ePBL") -> Predicti
         if "time" not in da.dims:                      # broadcast per-case constant
             da = da.expand_dims(time=ds.sizes["time"]).transpose("case", "time")
         return da.transpose("case", "time").values.reshape(-1)
+
+    # TODO: wb has to be sourced from feature_retreiver with the right sign for fucks sake
 
     M_alg = calculate_M(H=col(H), f=col("f"), u_star=col("u_star"),
                         B=col("B"), wb=-col("wb"), neutral_mode=neutral_mode)

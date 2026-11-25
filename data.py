@@ -65,6 +65,10 @@ import numpy as np
 import xarray as xr
 
 from metrics import apply_transform
+from physics import (
+    RHO0, G, ALPHA, CP, calculate_f, compute_u_star, buoyancy_flux, N0, velocity_work_terms,
+    mean_over_last_inertial_periods
+)
 
 try:
     import torch
@@ -72,72 +76,15 @@ except ImportError:
     torch = None
 
 
-# --------------------------------------------------------------------------- #
-# Physics helpers (previously duplicated in every compile_features notebook)
-# --------------------------------------------------------------------------- #
-OMEGA = 2 * np.pi / 24 / 60 / 60
-RHO0, G, ALPHA, CP = 1027.0, 9.81, 2e-4, 4e3
-
-
-def calculate_f(latitude: float) -> float:
-    return 2 * OMEGA * np.sin(np.pi * np.asarray(latitude) / 180)
-
-
-def calculate_T(latitude: float) -> float:
-    return 2 * np.pi / calculate_f(latitude)
-
-
-def compute_u_star(
-        tau: float,
-        rho: float = RHO0
-    ) -> float:
-    return (np.asarray(tau) / rho) ** 0.5
-
-
-def buoyancy_flux(
-        heat_flux: Union[np.ndarray, float], 
-        rho: float = RHO0, 
-        g: float = G, 
-        alpha: float = ALPHA, 
-        cp: float = CP
-    ) -> Union[np.ndarray, float]:
-    return g * alpha * np.asarray(heat_flux) / (rho * cp)
-
-
-def velocity_work_terms(
-        u: np.ndarray,
-        v: np.ndarray,
-        tau: np.ndarray,
-        prefix: str,
-        signed_veer: bool = False,
-    ) -> dict:
-    """Stress-work terms for one velocity pair, named ``{prefix}_{quantity}``.
-
-    See "Naming conventions" in the module docstring. ``tau`` is x-directed, so
-    the veer angle is measured from the +x axis. Note ``work_along_tau`` is
-    exactly ``|tau * u|``: the older formulation reached it via
-    ``|work * cos(veer)|``, in which ``tau`` cancelled, leaving only a 0/0
-    hazard where ``tau == 0``.
-    """
-    u, v, tau = np.asarray(u), np.asarray(v), np.asarray(tau)
-    speed = np.sqrt(u ** 2 + v ** 2)
-    veer = (np.arctan2(v, u) if signed_veer
-            else np.arccos(np.divide(u, speed, out=np.zeros_like(speed), where=speed > 0)))
-    return {
-        f"{prefix}_work": tau * speed,
-        f"{prefix}_veer": np.nan_to_num(veer),
-        f"{prefix}_work_along_tau": np.abs(tau * u),
-    }
-
-
 def case_forcings(case_dict: dict) -> dict:
     """Per-case scalar forcings from a GOTM training-set case dictionary."""
     hf = np.array([c["heat_flux"] for c in case_dict.values()])
     tau = np.array([c["tx"] for c in case_dict.values()])
     lat = np.array([c["lat"] for c in case_dict.values()])
+    temp_grad = np.array([c["temp_grad"] for c in case_dict.values()])
     return dict(
-        heat_flux=hf, tau=tau, lat=lat,
-        f=calculate_f(lat), u_star=compute_u_star(tau), B=buoyancy_flux(hf),
+        heat_flux=hf, tau=tau, lat=lat, temp_grad=temp_grad,
+        f=calculate_f(lat), u_star=compute_u_star(tau), B=buoyancy_flux(hf), N0=N0(temp_grad)
     )
 
 
@@ -154,14 +101,11 @@ class VarSpec:
     out      : name in the assembled Dataset (defaults to ``key``).
     required : a missing file raises ``FileNotFoundError``. Optional specs are
                skipped with a warning and recorded in ``ds.attrs['vars_skipped']``.
-    post     : ``callable(xr.Dataset) -> array``, for quantities that are not a
-               plain read (sign flips, fill values). Overrides ``key`` lookup.
     """
     suffix: str
     key: str
     out: Optional[str] = None
     required: bool = False
-    post: Optional[Callable] = None
 
     @property
     def name(self) -> str:
@@ -177,34 +121,32 @@ def _varspec(s) -> VarSpec:
     return VarSpec(*s)
 
 
-def _bl_tke(raw: xr.Dataset) -> np.ndarray:
-    """TKE-derived boundary-layer depth: sign-flipped, non-finite filled with -1."""
-    return -raw.where(np.isfinite(raw.bl), -1.0).bl.values
-
-
 # The state variables that *define* a transient m* dataset. Absent -> error.
-CORE_TRANSIENT_VARS: Tuple[VarSpec, ...] = (
+CORE_VARS: Tuple[VarSpec, ...] = (
     VarSpec("M.nc", "M", required=True),
-    VarSpec("bl.nc", "bl", "bl_rh18", required=True),
-    VarSpec("tke_bl.nc", "bl", "bl_tke", required=True, post=_bl_tke),
+    VarSpec("bl.nc", "bl", required=True)
 )
 
 # Candidate features: read when present, skipped with a warning when not.
 # Move a line into CORE_TRANSIENT_VARS (or pass required=True) to insist on it.
 OPTIONAL_TRANSIENT_VARS: Tuple[VarSpec, ...] = (
-    VarSpec("SS_bl_avg.nc", "SS_bl_mean", "SS_bl"),
-    VarSpec("NN_bl_avg.nc", "NN_bl_mean", "NN_bl"),
+    VarSpec("SS_bl.nc", "SS_bl"),
+    VarSpec("NN_bl.nc", "NN_bl"),
+    VarSpec("Rig_bl.nc", "Rig_bl"),
     VarSpec("wb_dataset.nc", "wb"),
     VarSpec("u_bl.nc", "u_bl"),
     VarSpec("v_bl.nc", "v_bl"),
     VarSpec("u_surf.nc", "u_surf"),
     VarSpec("v_surf.nc", "v_surf"),
+    VarSpec("M_tke_scaled.nc", "M", "M_tke_scaled"),
+    VarSpec("M_rh18_scaled.nc", "M", "M_rh18_scaled")
 )
 
 # (level, u name, v name). Derived terms are added only when both are present.
 VELOCITY_PAIRS: Tuple[Tuple[str, str, str], ...] = (
     ("surf", "u_surf", "v_surf"),
-    ("bl", "u_bl", "v_bl"),
+    ("bl_tke", "u_bl_tke", "v_bl_tke"),
+    ("bl_rh18", "u_bl_rh18", "v_bl_rh18")  # TODO: make it such that any bl method could be put here
 )
 
 # Profiles on the common sigma grid. Only method='interp' is currently valid,
@@ -214,11 +156,6 @@ CORE_PROFILE_VARS: Tuple[VarSpec, ...] = (
     VarSpec("N2_sigma_{method}.nc", "NN", required=True),
     VarSpec("tke_sigma_{method}.nc", "tke"),
     VarSpec("eps_sigma_{method}.nc", "eps"),
-)
-
-CORE_MEAN_VARS: Tuple[VarSpec, ...] = (
-    VarSpec("mean_Ms.npy", "M", required=True),
-    VarSpec("mean_bls.npy", "bl_rh18", required=True),
 )
 
 
@@ -309,15 +246,14 @@ class DatasetMaker(ABC):
                     )
                 skipped.append(s.name)
                 continue
-            if suffix.endswith(".npy"):
-                data[s.name] = np.asarray(np.load(path))
             else:
                 raw = xr.open_dataset(path)
-                if s.post is None and s.key not in raw:
-                    raise KeyError(
-                        f"{path}: no variable {s.key!r} (found {list(raw.data_vars)})"
-                    )
-                data[s.name] = np.asarray(s.post(raw) if s.post else raw[s.key].values)
+                if "bl" in s.name:
+                    for method in raw.bl_method.values:
+                        name = f"{s.name}_{method}"
+                        data[name] = raw[s.key].sel(bl_method=method).values
+                else:
+                    data[s.name] = raw[s.key].values
                 if depth_coord is not None:
                     if depth_coord not in raw.coords and depth_coord not in raw:
                         raise KeyError(
@@ -384,7 +320,7 @@ class TransientDatasetMaker(DatasetMaker):
     compile_features.ipynb). Stores the state M and forcings; lagged quantities
     (M_i-1, M_i+1, ...) are NOT stored -- FeatureSelector derives them.
 
-    Variables come from ``CORE_TRANSIENT_VARS`` (required) plus
+    Variables come from ``CORE_VARS`` (required) plus
     ``OPTIONAL_TRANSIENT_VARS`` (read when the file exists, skipped with a
     warning otherwise), and each is named per the module-docstring convention.
     Add your own without subclassing::
@@ -400,15 +336,17 @@ class TransientDatasetMaker(DatasetMaker):
     """
 
     kind = "transient"
-    core_vars = CORE_TRANSIENT_VARS + OPTIONAL_TRANSIENT_VARS
+    core_vars = CORE_VARS + OPTIONAL_TRANSIENT_VARS
 
     def __init__(self, data_dir, dataset_name, vars=None, extra_vars=(),
-                 signed_veer=False):
+                 signed_veer=False, tau_min=0.005):
         super().__init__(data_dir, dataset_name, vars, extra_vars)
         self.signed_veer = signed_veer
+        self.tau_min = tau_min
 
     def build(self) -> xr.Dataset:
         forc = case_forcings(self._cases())
+        mask = forc["tau"] > self.tau_min
         scalars, _, skipped, sources = self._read(self.vars)
         self._check_shapes(scalars)
         n_cases, n_time = scalars["M"].shape
@@ -420,9 +358,12 @@ class TransientDatasetMaker(DatasetMaker):
                     scalars[u_name], scalars[v_name], tau, level, self.signed_veer))
 
         # per-case constants (case,) -- broadcast by FeatureSelector
-        scalars.update(f=forc["f"], u_star=forc["u_star"], B=forc["B"])
+        scalars = {k: v[mask] for k, v in scalars.items()}
+        scalars.update(f=forc["f"][mask], u_star=forc["u_star"][mask],
+                       B=forc["B"][mask], N0=forc["N0"][mask])
         return assemble_dataset(scalars, attrs=dict(
-            **self._base_attrs(skipped, sources), n_cases=n_cases, n_time=n_time))
+            **self._base_attrs(skipped, sources), tau_min=self.tau_min, n_cases=n_cases, 
+            n_time=n_time))
 
 
 class ProfileTransientDatasetMaker(DatasetMaker):
@@ -445,7 +386,7 @@ class ProfileTransientDatasetMaker(DatasetMaker):
     """
 
     kind = "profile_transient"
-    core_vars = CORE_TRANSIENT_VARS + (
+    core_vars = CORE_VARS + (
         VarSpec("wb_dataset.nc", "wb"),
     )
     core_profiles = CORE_PROFILE_VARS
@@ -481,7 +422,7 @@ class ProfileTransientDatasetMaker(DatasetMaker):
         profiles = {k: v[mask] for k, v in profiles.items()}
         n_cases, n_time = scalars["M"].shape
         scalars.update(f=forc["f"][mask], u_star=forc["u_star"][mask],
-                       B=forc["B"][mask])
+                       B=forc["B"][mask], N0=forc["N0"][mask])
         return assemble_dataset(scalars, profiles, depth, attrs=dict(
             **self._base_attrs([*skipped, *p_skipped], [*sources, *p_sources]),
             method=self.method, tau_min=self.tau_min, n_cases=n_cases,
@@ -497,14 +438,26 @@ class MeanDatasetMaker(DatasetMaker):
     """
 
     kind = "mean"
-    core_vars = CORE_MEAN_VARS
+    core_vars = CORE_VARS
+
+    def __init__(self, data_dir, dataset_name, dt, vars=None, extra_vars=()):
+        super().__init__(data_dir, dataset_name, vars, extra_vars)
+        self.dt = dt
 
     def build(self) -> xr.Dataset:
         forc = case_forcings(self._cases())
         scalars, _, skipped, sources = self._read(self.vars)
         self._check_shapes(scalars)
-        scalars.update(f=forc["f"], u_star=forc["u_star"], B=forc["B"])
-        return assemble_dataset(scalars, attrs=dict(
+        n_cases, n_time = scalars["M"].shape
+        mean_scalars = {}
+        for key in scalars.keys():
+            ar = np.empty(n_cases)
+            for i in range(n_cases):
+                ar[i] = mean_over_last_inertial_periods(
+                    series=scalars[key][i], dt=self.dt, latitude=forc["lat"][i])
+            mean_scalars[key] = ar
+        mean_scalars.update(f=forc["f"], u_star=forc["u_star"], B=forc["B"], N0=forc["N0"])
+        return assemble_dataset(mean_scalars, attrs=dict(
             **self._base_attrs(skipped, sources), n_cases=len(forc["f"])))
 
 
@@ -517,10 +470,14 @@ class FeatureSpec:
 
     lag > 0 is a past value (lag=1 -> x_i-1); lag < 0 is a future value
     (lag=-1 -> x_i+1); lag = 0 is the value at the target time.
+
+    Possible to replace all steps in a timeseries with a constant value from the timeseries
+    with constant integer index.
     """
     name: str
     lag: int = 0
     transform: Optional[str] = None
+    constant: Optional[int] = None
 
     @property
     def label(self) -> str:
@@ -567,11 +524,13 @@ class FeatureSelector:
                     experiment.restore / integrate_tendency). ``y_state`` on the
                     result carries the state trajectory (real units, length n_time+1)
                     for that integration.
+    time_range :    subselect a time range for all raw variables (e.g. to drop 
+                    the first time step).
     """
 
     def __init__(self, ar_features, forcings, target,
                  mode="parallel", drop_zero_std=True, strict_nan=True,
-                 target_tendency=False):
+                 target_tendency=False, time_range=None):
         self.ar = [_spec(s) for s in ar_features]
         self.forcings = [_spec(s) for s in forcings]
         self.targets = [_spec(s) for s in (target if isinstance(target, (list, tuple)) else [target])]
@@ -579,14 +538,25 @@ class FeatureSelector:
         self.drop_zero_std = drop_zero_std
         self.strict_nan = strict_nan
         self.target_tendency = target_tendency
+        self.t_min, self.t_max = time_range
+
+    def _time_bounds(self, bound, n_time, val):
+        if bound and bound < 0:
+            return n_time + bound
+        elif bound:
+            return bound
+        else:
+            return val
 
     # -- time-lag window shared by features and targets --------------------- #
     def _window(self, n_time):
+        # TODO: not sure if this is correct so test
+        t_min, t_max = self._time_bounds(self.t_min, n_time, 0), self._time_bounds(self.t_max, n_time, n_time)
         lags = [s.lag for s in self.ar + self.forcings + self.targets]
         if self.target_tendency:
             lags += [t.lag + 1 for t in self.targets]   # previous state for dM = y(lag) - y(lag+1)
-        lo = max([0] + [l for l in lags if l > 0])
-        hi = n_time + min([0] + [l for l in lags if l < 0])
+        lo = max([t_min] + [l for l in lags if l > 0])
+        hi = t_max + min([0] + [l for l in lags if l < 0])
         if hi <= lo:
             raise ValueError("Lag choices leave no valid timesteps.")
         return lo, hi
@@ -603,7 +573,7 @@ class FeatureSelector:
                 da = da.shift(time=s.lag)
             if has_time:
                 da = da.transpose("case", "time", ...).isel(time=slice(lo, hi))
-                arr = da.values
+                arr = np.broadcast_to(da.values[:, s.constant][:, np.newaxis], da.values.shape) if s.constant else da.values
             else:
                 # per-case constant: broadcast across the trimmed window
                 arr = np.repeat(np.asarray(da.transpose("case", ...).values)[:, None],

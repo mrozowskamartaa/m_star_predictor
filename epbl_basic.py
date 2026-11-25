@@ -2,22 +2,6 @@ import numpy as np
 from typing import Union, Literal
 
 
-def calculate_f(latitude:  Union[float, np.ndarray]) ->  Union[float, np.ndarray]:
-    omega = 2 * np.pi / 24 / 60 / 60
-    return 2 * omega * np.sin(latitude * np.pi / 180)
-
-
-def calculate_T(latitude:  Union[float, np.ndarray]) ->  Union[float, np.ndarray]:
-    return 2 * np.pi / calculate_f(latitude)
-
-
-def compute_u_star(
-        tau: Union[float, np.ndarray],
-        rho: float = 1027
-) ->  Union[float, np.ndarray]:
-    return (tau / rho) ** 0.5
-
-
 def calculate_analytical_m_star_N(
         H: np.ndarray,
         f: Union[float, np.ndarray],

@@ -180,17 +180,38 @@ class AutoregressivePredictor(Predictor):
             yw = yb[:, :T_trunc, :].reshape(B * n_win, self.k, self.n_ar)
 
             x = xw[:, 0, :]
-            loss = torch.tensor(0.0, device=self.device)
+            loss_k, loss_t = torch.tensor(0.0, device=self.device), torch.tensor(0.0, device=self.device)
             for j in range(self.k):
                 y = _step(self.network, x, self.n_ar, self.predict_tendency)
-                loss = loss + self.criterion(y, yw[:, j, :])
+                loss_k = loss_k + self.criterion(y, yw[:, j, :])
                 if j + 1 < self.k:
                     x = torch.cat([y, xw[:, j + 1, self.n_ar:]], dim=-1)
 
+            loss_k = loss_k / self.k
+
+            # introduce a loop here to compute the loss for the truncated tail
+            if not T // self.k:
+                xt = xb[:, T_trunc:, :]
+                yt = yb[:, T_trunc:, :]
+
+                x = xt[:, 0, :]
+                for j in range(T_trunc-1):
+                    y = _step(self.network, x, self.n_ar, self.predict_tendency)
+                    loss_t = loss_t + self.criterion(y, yt[:, j, :])
+                    if j + 1 < T_trunc:
+                        x = torch.cat([y, xt[:, j + 1, self.n_ar:]], dim=-1)
+
+                loss_t = loss_t / T_trunc
+
+                loss = (loss_k + loss_t) / 2
+
+            else:
+                loss = loss_k
+
             self.optimizer.zero_grad()
-            (loss / self.k).backward()
+            loss.backward()
             self.optimizer.step()
-            total += (loss / self.k).item()
+            total += loss.item()
             n_batches += 1
         return total / n_batches
 
