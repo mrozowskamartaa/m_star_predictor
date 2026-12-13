@@ -16,11 +16,14 @@ in which the *first ``n_ar`` feature columns are the autoregressive state channe
   It operates on ``(case, time, feature)``, trains on k-step windows and tests on
   the full free rollout.
 """
+import math
+import statistics
 import time
 from abc import ABC, abstractmethod
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 
 # --------------------------------------------------------------------------- #
@@ -55,6 +58,28 @@ class FCNN(nn.Module):
 
     def forward(self, x):
         return self.network(x)
+
+
+ACTIVATIONS = {"relu": nn.ReLU, "tanh": nn.Tanh}
+
+
+def build_activation(name):
+    try:
+        return ACTIVATIONS[name]()
+    except KeyError:
+        raise ValueError(f"Unknown activation {name!r}; choose from {sorted(ACTIVATIONS)}.") from None
+
+
+def build_loss(name):
+    """Loss function named as in torch.nn.functional, e.g. "mse_loss" or "l1_loss".
+
+    Called as loss(pred, target) with the default mean reduction, like nn.MSELoss().
+    """
+    fn = getattr(F, name, None) if isinstance(name, str) else None
+    if fn is None or not callable(fn) or not name.endswith("_loss"):
+        raise ValueError(f"Unknown loss {name!r}: give the name of a torch.nn.functional "
+                         f"loss, e.g. 'mse_loss'.")
+    return fn
 
 
 # --------------------------------------------------------------------------- #
@@ -98,6 +123,90 @@ def rollout(network, seq, n_ar=1, predict_tendency=False):
 
 
 # --------------------------------------------------------------------------- #
+# Early stopping
+# --------------------------------------------------------------------------- #
+def _state_copy(network):
+    return {k: v.detach().cpu().clone() for k, v in network.state_dict().items()}
+
+
+class EarlyStopping:
+    """Stop when the smoothed test loss has not improved for ``patience`` epochs.
+
+    Each epoch the test loss is smoothed by the median of the last ``window``
+    epochs (robust to isolated spikes in a noisy tail). A new smoothed best must
+    beat the previous best by ``min_delta`` in log10 units, i.e. by a relative
+    amount (0.005 is about 1.2 %), so one threshold works at any loss magnitude.
+    No stop is decided before ``min_epochs``, so an early plateau (common with
+    tanh networks before the loss drops) is not mistaken for convergence.
+
+    The kept weights are those of the *raw* test-loss minimum (``best_state``):
+    the smoothed minimum is an average over a window and belongs to no single
+    set of weights. ``stop_reason`` records why training stopped:
+
+    * "increase"  - the smoothed loss now sits more than min_delta above its best;
+    * "plateau"   - it is within min_delta of its best;
+    * "nonfinite" - the test loss became NaN or inf.
+
+    ``update`` takes the network optionally so the rule can be tested on plain
+    loss sequences.
+    """
+
+    def __init__(self, patience=200, min_delta=5e-3, window=25, min_epochs=300):
+        if patience < 1 or window < 1 or min_epochs < 0 or min_delta < 0:
+            raise ValueError("patience and window must be >= 1; min_epochs and "
+                             "min_delta must be >= 0.")
+        self.patience = patience
+        self.min_delta = min_delta
+        self.window = window
+        self.min_epochs = min_epochs
+
+        self.train_history, self.test_history = [], []
+        self.best_loss = math.inf          # raw test-loss minimum
+        self.best_epoch = None
+        self.best_state = None
+        self.best_log_smooth = math.inf    # best smoothed loss, log10
+        self.best_smooth_epoch = None
+        self.smoothed = None               # latest smoothed loss (raw units)
+        self.stop_reason = None
+        self.stopped_epoch = None
+
+    def _stop(self, epoch, reason):
+        self.stop_reason, self.stopped_epoch = reason, epoch
+        return True
+
+    def update(self, epoch, train_loss, test_loss, network=None):
+        """Record one epoch; return True if training should stop."""
+        train_loss, test_loss = float(train_loss), float(test_loss)
+        self.train_history.append(train_loss)
+        self.test_history.append(test_loss)
+        if not math.isfinite(test_loss):
+            return self._stop(epoch, "nonfinite")
+
+        if test_loss < self.best_loss:
+            self.best_loss, self.best_epoch = test_loss, epoch
+            if network is not None:
+                self.best_state = _state_copy(network)
+
+        if len(self.test_history) < self.window:
+            return False
+        self.smoothed = statistics.median(self.test_history[-self.window:])
+        log_s = math.log10(max(self.smoothed, 1e-300))
+        if log_s < self.best_log_smooth - self.min_delta:
+            self.best_log_smooth, self.best_smooth_epoch = log_s, epoch
+
+        if epoch < self.min_epochs:
+            return False
+        if epoch - self.best_smooth_epoch >= self.patience:
+            rising = log_s - self.best_log_smooth > self.min_delta
+            return self._stop(epoch, "increase" if rising else "plateau")
+        return False
+
+    def summary(self):
+        return dict(best_epoch=self.best_epoch, best_test_loss=self.best_loss,
+                    stopped_epoch=self.stopped_epoch, stop_reason=self.stop_reason)
+
+
+# --------------------------------------------------------------------------- #
 # Predictors
 # --------------------------------------------------------------------------- #
 class Predictor(ABC):
@@ -118,17 +227,44 @@ class Predictor(ABC):
     def test_epoch(self, loader):
         ...
 
-    def fit(self, train_loader, test_loader, n_epochs):
-        """Train + validate. Yields (epoch, train_losses, test_losses) each epoch."""
+    def fit(self, train_loader, test_loader, n_epochs, early_stopping=None,
+            lr_scheduler=None):
+        """Train + validate. Yields (epoch, train_losses, test_losses) each epoch.
+
+        early_stopping : an EarlyStopping; training stops when it says so, and once
+                         the loop ends the network is reset to its best weights
+                         (the final weights are kept in ``self.final_state``).
+        lr_scheduler   : e.g. torch.optim.lr_scheduler.ReduceLROnPlateau wrapping
+                         this predictor's optimizer. It is stepped with the smoothed
+                         test loss when early stopping provides one, else the raw
+                         test loss. ``self.lr_trajectory`` records the lr per epoch.
+        """
         train_losses, test_losses = [], []
+        self.lr_trajectory = []
+        self.final_state = None
         start = time.time()
         try:
             for epoch in range(1, n_epochs + 1):
+                self.lr_trajectory.append(self.optimizer.param_groups[0]["lr"])
                 train_losses.append(self.train_epoch(train_loader))
                 test_losses.append(self.test_epoch(test_loader))
                 print(f"Epoch {epoch}: train {train_losses[-1]:.3e}; "
                       f"test {test_losses[-1]:.3e}.")
+                stop = (early_stopping is not None and
+                        early_stopping.update(epoch, train_losses[-1], test_losses[-1],
+                                              self.network))
+                if lr_scheduler is not None and not stop:
+                    smoothed = early_stopping.smoothed if early_stopping is not None else None
+                    lr_scheduler.step(smoothed if smoothed is not None else test_losses[-1])
                 yield epoch, train_losses, test_losses
+                if stop:
+                    print(f"Early stopping at epoch {epoch} ({early_stopping.stop_reason}); "
+                          f"best epoch {early_stopping.best_epoch}.")
+                    break
+            # only reached when the loop ends normally, not when the caller breaks out
+            if early_stopping is not None and early_stopping.best_state is not None:
+                self.final_state = _state_copy(self.network)
+                self.network.load_state_dict(early_stopping.best_state)
         finally:
             print(f"Training completed in {int(time.time() - start)} seconds.")
 
@@ -168,45 +304,38 @@ class AutoregressivePredictor(Predictor):
         super().__init__(*args, **kwargs)
         self.k = k
 
+    def _window_loss(self, xw, yw):
+        """Mean per-step loss of a free rollout over windows xw (N, L, F), seeded by
+        the true state at the first step of each window."""
+        length = xw.shape[1]
+        x = xw[:, 0, :]
+        loss = 0.0
+        for j in range(length):
+            y = _step(self.network, x, self.n_ar, self.predict_tendency)
+            loss = loss + self.criterion(y, yw[:, j, :])
+            if j + 1 < length:
+                x = torch.cat([y, xw[:, j + 1, self.n_ar:]], dim=-1)
+        return loss / length
+
     def train_epoch(self, loader):
+        """Train on k-step windows. When T % k != 0 the remaining tail is one more,
+        shorter window; the window and tail losses are weighted by their number of
+        steps, so the batch loss is the mean over all T predicted steps."""
         self.network.to(self.device).train()
         total, n_batches = 0.0, 0
         for xb, yb in loader:
             xb, yb = xb.to(self.device), yb.to(self.device)
             B, T, F = xb.shape
-            n_win = T // self.k
-            T_trunc = n_win * self.k                    # drop the tail if T % k != 0
-            xw = xb[:, :T_trunc, :].reshape(B * n_win, self.k, F)
-            yw = yb[:, :T_trunc, :].reshape(B * n_win, self.k, self.n_ar)
-
-            x = xw[:, 0, :]
-            loss_k, loss_t = torch.tensor(0.0, device=self.device), torch.tensor(0.0, device=self.device)
-            for j in range(self.k):
-                y = _step(self.network, x, self.n_ar, self.predict_tendency)
-                loss_k = loss_k + self.criterion(y, yw[:, j, :])
-                if j + 1 < self.k:
-                    x = torch.cat([y, xw[:, j + 1, self.n_ar:]], dim=-1)
-
-            loss_k = loss_k / self.k
-
-            # introduce a loop here to compute the loss for the truncated tail
-            if not T // self.k:
-                xt = xb[:, T_trunc:, :]
-                yt = yb[:, T_trunc:, :]
-
-                x = xt[:, 0, :]
-                for j in range(T_trunc-1):
-                    y = _step(self.network, x, self.n_ar, self.predict_tendency)
-                    loss_t = loss_t + self.criterion(y, yt[:, j, :])
-                    if j + 1 < T_trunc:
-                        x = torch.cat([y, xt[:, j + 1, self.n_ar:]], dim=-1)
-
-                loss_t = loss_t / T_trunc
-
-                loss = (loss_k + loss_t) / 2
-
-            else:
-                loss = loss_k
+            n_win, tail = divmod(T, self.k)
+            T_main = n_win * self.k
+            loss = 0.0
+            if n_win:
+                xw = xb[:, :T_main, :].reshape(B * n_win, self.k, F)
+                yw = yb[:, :T_main, :].reshape(B * n_win, self.k, yb.shape[-1])
+                loss = loss + self._window_loss(xw, yw) * T_main
+            if tail:
+                loss = loss + self._window_loss(xb[:, T_main:, :], yb[:, T_main:, :]) * tail
+            loss = loss / T
 
             self.optimizer.zero_grad()
             loss.backward()

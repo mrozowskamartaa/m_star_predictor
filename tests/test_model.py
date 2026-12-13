@@ -141,3 +141,180 @@ def test_parallel_and_ar_share_step_for_seq_len_one():
     parallel_out = _step(net, x, n_ar=1, predict_tendency=True)
     ar_out = rollout(net, x.unsqueeze(1), n_ar=1, predict_tendency=True)[:, 0, :]
     torch.testing.assert_close(parallel_out, ar_out)
+
+
+# --------------------------------------------------------------------------- #
+# Autoregressive tail (T % k != 0)
+# --------------------------------------------------------------------------- #
+class _CountingMSE(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.n_calls = 0
+
+    def forward(self, pred, y):
+        self.n_calls += 1
+        return ((pred - y) ** 2).mean()
+
+
+@pytest.mark.parametrize("T,k", [(8, 4), (10, 4), (3, 4)])
+def test_ar_train_epoch_scores_every_step(T, k):
+    torch.manual_seed(0)
+    X, y = torch.randn(2, T, 3), torch.randn(2, T, 1)
+    loader = Data.DataLoader(Data.TensorDataset(X, y), batch_size=2)
+    net = nn.Linear(3, 1)
+    crit = _CountingMSE()
+    pred = AutoregressivePredictor(net, crit, optim.SGD(net.parameters(), lr=0.0), "cpu",
+                                   n_ar=1, k=k)
+    loss = pred.train_epoch(loader)
+    n_win, tail = divmod(T, k)
+    assert crit.n_calls == (k if n_win else 0) + tail     # one call per step of each window
+    assert np.isfinite(loss)
+
+
+def test_ar_tail_loss_is_mean_over_all_steps():
+    # with a frozen net the loss must equal the per-step mean over all T steps of the
+    # rollouts (windows of k, then the tail), each seeded with the true state
+    torch.manual_seed(0)
+    T, k = 7, 3
+    X, y = torch.randn(1, T, 2), torch.randn(1, T, 1)
+    net = nn.Linear(2, 1)
+    pred = AutoregressivePredictor(net, nn.MSELoss(), optim.SGD(net.parameters(), lr=0.0),
+                                   "cpu", n_ar=1, k=k)
+    loss = pred.train_epoch(Data.DataLoader(Data.TensorDataset(X, y), batch_size=1))
+    with torch.no_grad():
+        errs = []
+        for s, e in [(0, 3), (3, 6), (6, 7)]:
+            out = rollout(net, X[:, s:e], n_ar=1)
+            errs += [((out[:, j] - y[:, s + j]) ** 2).mean().item() for j in range(e - s)]
+    assert loss == pytest.approx(np.mean(errs), rel=1e-5)
+
+
+# --------------------------------------------------------------------------- #
+# Loss / activation factories
+# --------------------------------------------------------------------------- #
+def test_build_loss_uses_functional_names():
+    from model import build_loss
+    a, b = torch.tensor([0.0, 2.0]), torch.tensor([1.0, 0.0])
+    assert build_loss("mse_loss")(a, b).item() == pytest.approx(2.5)
+    assert build_loss("l1_loss")(a, b).item() == pytest.approx(1.5)
+    for bad in ("relu", "not_a_loss", None):
+        with pytest.raises(ValueError):
+            build_loss(bad)
+
+
+def test_build_activation():
+    from model import build_activation
+    assert isinstance(build_activation("tanh"), nn.Tanh)
+    with pytest.raises(ValueError):
+        build_activation("swish")
+
+
+# --------------------------------------------------------------------------- #
+# Early stopping on synthetic loss sequences
+# --------------------------------------------------------------------------- #
+def _feed(stopper, test_losses, train_losses=None):
+    for e, te in enumerate(test_losses, start=1):
+        tr = train_losses[e - 1] if train_losses is not None else te
+        if stopper.update(e, tr, te):
+            return e
+    return None
+
+
+def test_early_stopping_never_stops_on_steady_decrease():
+    from model import EarlyStopping
+    es = EarlyStopping(patience=20, window=5, min_epochs=0)
+    assert _feed(es, [10 * 0.98 ** e for e in range(500)]) is None
+    assert es.stop_reason is None
+
+
+def test_early_stopping_flags_increase_and_keeps_raw_minimum():
+    from model import EarlyStopping
+    rng = np.random.default_rng(0)
+    e = np.arange(1, 601)
+    u = 10 ** (((e - 200) / 200.0) ** 2 - 2)                 # U-shape, minimum at 200
+    noisy = u * (1 + 0.05 * rng.standard_normal(len(e)))
+    es = EarlyStopping(patience=100, window=15, min_epochs=50)
+    stopped = _feed(es, noisy)
+    assert stopped is not None and es.stop_reason == "increase"
+    assert abs(es.best_epoch - 200) < 30
+    assert es.best_loss == pytest.approx(noisy[:stopped].min())
+
+
+def test_early_stopping_flags_plateau_despite_spikes():
+    from model import EarlyStopping
+    rng = np.random.default_rng(1)
+    losses = list(np.geomspace(1.0, 0.01, 100)) + [0.01] * 400
+    losses = [l * (1 + 0.01 * rng.standard_normal()) for l in losses]
+    for i in range(120, 500, 37):                             # isolated spikes
+        losses[i] *= 20
+    es = EarlyStopping(patience=80, window=9, min_epochs=0)
+    stopped = _feed(es, losses)
+    assert es.stop_reason == "plateau"
+    assert 150 < stopped < 260
+
+
+def test_early_stopping_waits_for_min_epochs():
+    # a tanh-like early plateau followed by a drop must not stop before min_epochs
+    from model import EarlyStopping
+    losses = [1.0] * 300 + list(np.geomspace(1.0, 1e-3, 200)) + [1e-3] * 50
+    es = EarlyStopping(patience=100, window=5, min_epochs=400)
+    stopped = _feed(es, losses)
+    assert stopped is None or stopped > 500
+    early = EarlyStopping(patience=100, window=5, min_epochs=0)
+    assert _feed(early, losses) < 300                          # what min_epochs prevents
+
+
+def test_early_stopping_stops_on_nonfinite():
+    from model import EarlyStopping
+    es = EarlyStopping(patience=10, window=3, min_epochs=0)
+    assert _feed(es, [1.0, 0.9, float("nan"), 0.8]) == 3
+    assert es.stop_reason == "nonfinite"
+
+
+def test_fit_stops_early_and_restores_best_weights():
+    from model import EarlyStopping
+
+    class Trajectory:                                      # scripted test losses
+        def __init__(self, losses):
+            self.losses = iter(losses)
+
+    losses = [1.0, 0.5, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] + [1.0] * 40
+    net = nn.Linear(1, 1)
+
+    class Scripted(ParallelPredictor):
+        def train_epoch(self, loader):
+            with torch.no_grad():
+                self.network.weight.add_(1.0)              # weights change every epoch
+            return 0.1
+
+        def test_epoch(self, loader, _it=iter(losses)):
+            return next(_it)
+
+    pred = Scripted(net, nn.MSELoss(), optim.SGD(net.parameters(), lr=0.1), "cpu")
+    w0 = net.weight.item()
+    es = EarlyStopping(patience=4, window=1, min_epochs=0)
+    epochs = [e for e, _, _ in pred.fit(None, None, n_epochs=50, early_stopping=es)]
+    assert epochs[-1] == es.stopped_epoch < 50
+    assert es.best_epoch == 3 and es.stop_reason == "increase"
+    assert net.weight.item() == pytest.approx(w0 + 3)          # weights from epoch 3
+    assert pred.final_state["weight"].item() == pytest.approx(w0 + epochs[-1])
+
+
+def test_fit_lr_scheduler_reduces_lr_on_plateau():
+    net = nn.Linear(1, 1)
+
+    class Flat(ParallelPredictor):
+        def train_epoch(self, loader):
+            return 1.0
+
+        def test_epoch(self, loader):
+            return 1.0
+
+    opt = optim.Adam(net.parameters(), lr=1e-2)
+    pred = Flat(net, nn.MSELoss(), opt, "cpu")
+    sched = optim.lr_scheduler.ReduceLROnPlateau(opt, factor=0.5, patience=2)
+    for _ in pred.fit(None, None, n_epochs=20, lr_scheduler=sched):
+        pass
+    assert pred.lr_trajectory[0] == 1e-2
+    assert pred.lr_trajectory[-1] < 1e-2
+    assert len(pred.lr_trajectory) == 20

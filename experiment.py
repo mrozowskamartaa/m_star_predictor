@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, asdict, field
+import warnings
+from dataclasses import dataclass, asdict, field, fields
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -24,11 +25,13 @@ import torch
 from torch import nn
 
 from metrics import normalize, real_units, invert_transform, compute_rmse
-from model import FCNN, LinearRegression, _step, rollout
+from model import FCNN, LinearRegression, _step, rollout, build_activation
 from data import FeatureSelector, FeatureSpec
 
 CONFIG_FILE = "config.json"
-WEIGHTS_FILE = "weights.pt"
+WEIGHTS_FILE = "weights.pt"            # the selected (best) weights
+LAST_WEIGHTS_FILE = "weights_last.pt"  # final weights, when early stopping picked others
+ENSEMBLE_FILE = "ensemble.json"        # marks an ensemble directory (experiment_ensemble)
 
 
 # --------------------------------------------------------------------------- #
@@ -44,6 +47,19 @@ def _specs(dicts):
 
 @dataclass
 class PredictorConfig:
+    """One run. Ids:
+
+    * ``run_id``  - the run's directory name when it was trained (informational;
+      Registry and restore use the actual directory).
+    * ``short_id`` - label for figures; falls back to run_id (see ``label``).
+    * ``long_id``  - descriptive id built from the full config.
+    * ``ensemble_id`` / ``member_index`` - set for ensemble members.
+
+    ``n_epochs`` is the maximum number of epochs; ``stopped_epoch`` is where
+    training ended and ``best_epoch`` the epoch whose weights are in weights.pt.
+    All fields after ``target_tendency`` are optional, so configs written before
+    they existed still load.
+    """
     run_id: str
     mode: str                       # "parallel" | "autoregressive"
     dataset_path: str
@@ -79,6 +95,19 @@ class PredictorConfig:
     val_rmse: float
     notes: str = ""
     target_tendency: bool = False   # train on dM, reconstruct state by cumulative sum
+    # ids
+    short_id: Optional[str] = None
+    long_id: Optional[str] = None
+    ensemble_id: Optional[str] = None
+    member_index: Optional[int] = None
+    # early stopping / lr schedule
+    early_stopping: Optional[dict] = None    # EarlyStopping kwargs
+    lr_scheduler: Optional[dict] = None      # ReduceLROnPlateau kwargs
+    lr_trajectory: Optional[List[float]] = None
+    best_epoch: Optional[int] = None
+    stopped_epoch: Optional[int] = None
+    stop_reason: Optional[str] = None        # max_epochs | plateau | increase | nonfinite
+    code_version: Optional[str] = None       # git commit the run was trained with
 
     def __post_init__(self):
         # JSON has no tuples: a loaded config carries time_range as a list
@@ -92,6 +121,10 @@ class PredictorConfig:
             )
 
     # -- convenience -------------------------------------------------------- #
+    @property
+    def label(self):
+        return self.short_id or self.run_id
+
     @property
     def target_transform(self):
         return self.target[0].get("transform")
@@ -112,7 +145,7 @@ class PredictorConfig:
         )
 
     def build_network(self):
-        act = {"relu": nn.ReLU(), "tanh": nn.Tanh()}[self.activation]
+        act = build_activation(self.activation)
         n_in = len(self.feature_names)
         n_out = len(self.target)
         if self.network == "fcnn":
@@ -130,24 +163,54 @@ class PredictorConfig:
     @classmethod
     def load(cls, run_dir):
         with open(os.path.join(run_dir, CONFIG_FILE)) as f:
-            return cls(**json.load(f))
+            d = json.load(f)
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(d) - known)
+        if unknown:
+            warnings.warn(f"{run_dir}: ignoring unknown config fields {unknown} "
+                          f"(written by newer code?).")
+        return cls(**{k: v for k, v in d.items() if k in known})
 
 
 # --------------------------------------------------------------------------- #
 # Registry
 # --------------------------------------------------------------------------- #
 class Registry:
-    """Lists and loads runs under a root directory (e.g. m_star_predictors/)."""
+    """Lists and loads runs under a root directory (e.g. predictors/).
 
-    SCALAR_FIELDS = ("run_id", "mode", "network", "activation", "predict_tendency",
-                     "n_ar", "k", "learning_rate", "weight_decay", "n_epochs", "val_rmse")
+    A sub-directory holding config.json is a standalone run; one holding
+    ensemble.json is an ensemble whose members live in its sub-directories
+    (m000, m001, ...). Run ids are paths relative to the root, so a member is
+    "<ensemble>/m003".
+
+    * ``table()``      - one row per standalone run or ensemble (short).
+    * ``runs_table()`` - one row per network, members included (long).
+    """
+
+    SCALAR_FIELDS = ("short_id", "mode", "network", "n_neurons_list", "activation", "loss",
+                     "predict_tendency", "target_tendency", "n_ar", "k", "learning_rate",
+                     "weight_decay", "n_epochs", "best_epoch", "stop_reason", "val_rmse")
 
     def __init__(self, root):
         self.root = root
 
-    def run_ids(self):
-        return sorted(d for d in os.listdir(self.root)
-                      if os.path.exists(os.path.join(self.root, d, CONFIG_FILE)))
+    def _dirs_with(self, filename, parent=""):
+        base = os.path.join(self.root, parent)
+        return sorted(d for d in os.listdir(base)
+                      if os.path.exists(os.path.join(base, d, filename)))
+
+    def ensemble_ids(self):
+        return self._dirs_with(ENSEMBLE_FILE)
+
+    def member_ids(self, ensemble_id):
+        return [f"{ensemble_id}/{d}" for d in self._dirs_with(CONFIG_FILE, ensemble_id)]
+
+    def run_ids(self, include_members=False):
+        ids = self._dirs_with(CONFIG_FILE)
+        if include_members:
+            for e in self.ensemble_ids():
+                ids += self.member_ids(e)
+        return ids
 
     def path(self, run_id):
         return os.path.join(self.root, run_id)
@@ -155,13 +218,47 @@ class Registry:
     def load(self, run_id):
         return PredictorConfig.load(self.path(run_id))
 
+    def manifest(self, ensemble_id):
+        with open(os.path.join(self.path(ensemble_id), ENSEMBLE_FILE)) as f:
+            return json.load(f)
+
+    def _run_row(self, run_id, c):
+        return ({"run_id": run_id} | {f: getattr(c, f, None) for f in self.SCALAR_FIELDS}
+                | {"features": ",".join(c.feature_names)})
+
     def table(self):
+        """One row per standalone run (kind "run") or ensemble (kind "ensemble").
+
+        An ensemble row shows its size, how many members finished, the swept
+        axes, and its best member by val_rmse.
+        """
+        import pandas as pd
+        rows = [{"kind": "run"} | self._run_row(rid, self.load(rid)) for rid in self.run_ids()]
+        for e in self.ensemble_ids():
+            m = self.manifest(e)
+            configs = [(mid, self.load(mid)) for mid in self.member_ids(e)]
+            done = [(mid, c) for mid, c in configs if c.val_rmse is not None]
+            best = min(done, key=lambda mc: mc[1].val_rmse, default=(None, None))
+            base = m.get("base", {})
+            rows.append(dict(
+                kind="ensemble", run_id=e, short_id=m.get("short_id"),
+                mode=base.get("mode"), predict_tendency=base.get("predict_tendency"),
+                target_tendency=base.get("target_tendency"),
+                n_members=len(m.get("members", [])), n_done=len(configs),
+                axes=",".join(m.get("axes", [])),
+                best_member=best[1].label if best[1] else None,
+                val_rmse=best[1].val_rmse if best[1] else None,
+            ))
+        return pd.DataFrame(rows).sort_values("run_id", ignore_index=True) if rows else pd.DataFrame()
+
+    def runs_table(self):
+        """One row per network: standalone runs and every finished ensemble member."""
         import pandas as pd
         rows = []
-        for rid in self.run_ids():
+        for rid in self.run_ids(include_members=True):
             c = self.load(rid)
-            rows.append({f: getattr(c, f) for f in self.SCALAR_FIELDS}
-                        | {"features": ",".join(c.feature_names)})
+            rows.append({"run_id": rid, "ensemble_id": c.ensemble_id, "long_id": c.long_id}
+                        | self._run_row(rid, c))
         return pd.DataFrame(rows)
 
 
@@ -229,9 +326,28 @@ def integrate_tendency(dM, m0):
     return m0 + torch.cat([zero, torch.cumsum(dM, dim=1)], dim=1)
 
 
-def _predict_split(cfg, path, net, device):
-    ds = xr.open_dataset(path)
-    res = cfg.to_selector().select(ds)
+def align_columns(res, feature_names):
+    """Reorder/subset res.X to the given feature names (in place).
+
+    Columns dropped at train time for zero variance are not dropped again when
+    another dataset is selected (drop_zero_std=False), so select them by name.
+    """
+    if res.feature_names == list(feature_names):
+        return res
+    missing = [n for n in feature_names if n not in res.feature_names]
+    if missing:
+        raise ValueError(f"Feature columns {missing} not found in the dataset selection.")
+    idx = [res.feature_names.index(n) for n in feature_names]
+    res.X = res.X[..., idx]
+    res.feature_names = list(feature_names)
+    return res
+
+
+def _predict_split(cfg, ds, net, device):
+    """Run the network on a dataset (an xr.Dataset or a path to one)."""
+    if isinstance(ds, (str, os.PathLike)):
+        ds = xr.open_dataset(ds)
+    res = align_columns(cfg.to_selector().select(ds), cfg.feature_names)
     fmean = torch.tensor(cfg.feature_mean)
     fstd = torch.tensor(cfg.feature_std)
     tmean = torch.tensor(cfg.target_mean)
@@ -277,18 +393,29 @@ def series_time_offset(cfg) -> int:
     return lo - lag - (1 if cfg.target_tendency else 0)
 
 
-def restore(run_dir, override_val_path=None, device="cpu") -> Prediction:
+def restore(run_dir, override_val_path=None, device="cpu", splits=("train", "val"),
+            label=None) -> Prediction:
+    """Re-run a saved network on its datasets.
+
+    splits : which of "train" / "val" to compute (each is a full forward pass).
+    label  : figure label; defaults to the config's short_id, else its run_id.
+    """
     cfg = PredictorConfig.load(run_dir)
     if override_val_path:
         cfg.val_dataset_path = override_val_path
+    unknown = set(splits) - {"train", "val"}
+    if unknown:
+        raise ValueError(f"Unknown splits {sorted(unknown)}; use 'train' and/or 'val'.")
     net = cfg.build_network()
     net.load_state_dict(torch.load(os.path.join(run_dir, WEIGHTS_FILE),
                                    map_location=device))
-    net.eval()
+    net.to(device).eval()
+    paths = {"train": cfg.dataset_path, "val": cfg.val_dataset_path}
+    out = {k: _predict_split(cfg, paths[k], net, device) for k in splits}
     return Prediction(
-        label=cfg.run_id,
-        train=_predict_split(cfg, cfg.dataset_path, net, device),
-        val=_predict_split(cfg, cfg.val_dataset_path, net, device),
+        label=label or cfg.label,
+        train=out.get("train"),
+        val=out.get("val"),
         feature_names=cfg.feature_names, mode=cfg.mode, config=cfg,
         time_offset=series_time_offset(cfg),
     )

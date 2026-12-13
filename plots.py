@@ -257,6 +257,11 @@ def rmse_table(*preds, split="val", quantities=("state", "tendency"), methods=("
     import pandas as pd
 
     preds = _flatten_preds(preds)
+    labels = [pr.label for pr in preds]
+    dupes = sorted({l for l in labels if labels.count(l) > 1})
+    if dupes:
+        raise ValueError(f"Duplicate prediction labels {dupes}: set Prediction.label, or use "
+                         f"Ensemble.predictions(prefix=True) when mixing ensembles.")
     methods = [methods] if isinstance(methods, str) or callable(methods) else list(methods)
     methods = [_resolve_method(m) for m in methods]
     show_method = [name for name, _ in methods] != ["global"]
